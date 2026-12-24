@@ -2,8 +2,10 @@ import os
 
 name = os.listdir("/input")[0]
 data = os.read(os.open("/input/" + name, 0), 1048576)
-n = len(data) - 1
-if n < 1024:
+n = len(data) - (data[-1] == 10)
+
+
+def byte_loop():
     out = []
     i = 0
     while i < n:
@@ -15,82 +17,78 @@ if n < 1024:
             count = count * 10 + data[i] - 48
             i += 1
         out.append(bytes((letter,)) * count)
-    result = b"".join(out)
+    return [b"".join(out)]
+
+
+if n < 8192:
+    # Small inputs (including a single huge run) need no imports beyond
+    # os: a plain byte loop beats paying for struct/operator setup.
+    pieces = byte_loop()
+elif not n % 2 and data[1:257:2] == b"1" * 128 \
+        and data[1:n:2] == b"1" * (n // 2):
+    # Every count is one: the decoded line is just the letters, taken
+    # with one strided slice. The short sample keeps this check at a
+    # few microseconds on inputs that are not all ones.
+    pieces = [data[0:n:2]]
 else:
-    letters = data.translate(None, b"0123456789\n")
-    # Extra digits beyond one per pair bound the multi-digit pair count;
-    # past roughly a thousand of them the per-segment overhead of the
-    # aligned path stops paying, so fall through to the cache path.
-    if len(data) - 2 * len(letters) - 1 <= 1000:
-        # Few multi-digit counts: the stretches between them are aligned
-        # two-byte pairs, so one list lookup per pair (letter | digit << 8)
-        # resolves a whole stretch through C-level map/join. Multi-digit
-        # pairs are located with a class-string scan and expanded directly.
-        cls = data.translate(bytes.maketrans(
-            b"abcdefghijklmnopqrstuvwxyz0123456789\n",
-            b"a" * 26 + b"0" * 10 + b"a"))
-        table = [b""] * 65536
-        for digit in range(49, 58):
-            base = digit << 8
-            table[base + 97:base + 123] = [
-                bytes((letter,)) * (digit - 48)
-                for letter in range(97, 123)]
-        get = table.__getitem__
-        pieces = []
-        start = 0
-        while True:
-            i = cls.find(b"a00", start)
-            if i < 0:
-                break
-            if i > start:
-                pieces.append(b"".join(
-                    map(get, memoryview(data[start:i]).cast("H"))))
-            end = cls.find(b"a", i + 1)
-            if end < 0:
-                end = n
-            pieces.append(bytes((data[i],)) * int(data[i + 1:end]))
-            start = end
-        if start < n:
-            pieces.append(b"".join(
-                map(get, memoryview(data[start:n]).cast("H"))))
-        result = b"".join(pieces)
-    else:
-        # Many multi-digit counts: bulk translate/split parsing and a
-        # preseeded per-letter run cache resolved by C-level map. Counts
-        # above the preseeded range fill the cache on first sight.
-        class Runs(dict):
-            __slots__ = ("letter",)
+    from operator import itemgetter
+    from struct import Struct
 
-            def __missing__(self, key):
-                run = bytes((self.letter,)) * int(key)
-                self[key] = run
-                return run
+    # Translating every letter to "s" turns a chunk like b"a10b1" into
+    # b"s10s1"; dropping the first byte and appending one "s" gives the
+    # struct format b"10s1s". Packing that format with, per pair, a
+    # long template of the pair's letter repeated truncates each
+    # template to exactly its count, so one C-level pack expands every
+    # run in the chunk. Letters come from a second translate that
+    # deletes the digits, and itemgetter resolves them to templates
+    # without a Python-level loop.
+    table = bytes.maketrans(b"abcdefghijklmnopqrstuvwxyz\n", b"s" * 27)
 
-        keys = (b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9",
-                b"10", b"11", b"12", b"13", b"14", b"15", b"16", b"17",
-                b"18", b"19", b"20")
+    def expand(size):
         by_letter = [None] * 256
         for letter in range(97, 123):
-            single = bytes((letter,))
-            runs = Runs(zip(keys, (
-                single, single * 2, single * 3, single * 4, single * 5,
-                single * 6, single * 7, single * 8, single * 9,
-                single * 10, single * 11, single * 12, single * 13,
-                single * 14, single * 15, single * 16, single * 17,
-                single * 18, single * 19, single * 20)))
-            runs.letter = letter
-            by_letter[letter] = runs
-        counts = data.translate(
-            bytes.maketrans(b"abcdefghijklmnopqrstuvwxyz\n",
-                            b" " * 27)).split()
-        result = b"".join(map(dict.__getitem__,
-                               map(by_letter.__getitem__, letters), counts))
+            by_letter[letter] = bytes((letter,)) * size
+        pieces = []
+        padded = False
+        start = 0
+        while start < n:
+            # About 12 KB of input per pack was the local sweet spot:
+            # smaller chunks pay per-chunk translate/Struct overhead,
+            # one whole-input pack builds a 100k-argument tuple.
+            end = start + 12288
+            if end >= n:
+                end = n
+            else:
+                # Advance to the next pair boundary: the byte after a
+                # run of digits is the next letter (or the final LF).
+                while 48 <= data[end] <= 57:
+                    end += 1
+            seg = data[start:end]
+            piece = Struct(seg.translate(table)[1:] + b"s").pack(
+                *itemgetter(*seg.translate(None, b"0123456789\n"))(
+                    by_letter))
+            if not padded and b"\x00" in piece:
+                # A count longer than the template was null-padded by
+                # pack instead of repeated; caller retries bigger.
+                padded = True
+            pieces.append(piece)
+            start = end
+        return pieces, padded
+
+    pieces, padded = expand(16384)
+    if padded:
+        # Rare: some count exceeds 16384. The output cap is 1,000,000,
+        # so templates that long always cover the largest count.
+        pieces, padded = expand(1000000)
+
+pieces.append(b"\n")
 fd = os.open("/output/" + name[:-3] + ".out",
              os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-written = os.writev(fd, (result, b"\n"))
-if written < len(result) + 1:
+written = os.writev(fd, pieces)
+total = sum(map(len, pieces))
+if written < total:
     # Rare partial write: resend whatever the first writev did not take.
-    rest = memoryview(result + b"\n")[written:]
+    rest = memoryview(b"".join(pieces))[written:]
     while rest:
         rest = rest[os.write(fd, rest):]
 os._exit(0)
